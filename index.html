@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sabre drill yard</title>
+<style>
+body{margin:0;background:#1f2a44;color:#f3efe2;font:18px Georgia,serif;overflow:hidden}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:16px;background:#1f2a44ee;border-top:4px solid #c8a24a}
+button{font:inherit;padding:10px 18px;margin:4px 8px 4px 0;background:#c8a24a;color:#1f2a44;border:0;cursor:pointer}
+p{margin:6px 0}
+</style>
+</head>
+<body>
+<div id="ui">
+  <p>Hold grip to grab the sabre or holster. Move with either thumbstick, and pump both arms to run faster.</p>
+  <button id="vr">Enter VR</button><button id="hand">Holster: right hip</button>
+  <p id="msg"></p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x9fb8cc);
+const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.05,100);
+camera.position.set(0,1.6,.8);
+const rig=new THREE.Group();rig.add(camera);scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff,0x55603a,1));
+const sun=new THREE.DirectionalLight(0xffffff,.5);sun.position.set(3,6,2);scene.add(sun);
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+function mesh(geo,color,parent,x=0,y=0,z=0){const m=new THREE.Mesh(geo,mat(color));m.position.set(x,y,z);parent.add(m);return m}
+const box=(w,h,d)=>new THREE.BoxGeometry(w,h,d);
+const cyl=(r,h)=>new THREE.CylinderGeometry(r,r,h,16);
+mesh(box(30,.1,30),0x7d7a52,scene,0,-.05,0);
+for(let i=-7;i<=7;i++){mesh(box(.15,1.1,.15),0x5b4330,scene,i,.55,-6);}
+mesh(box(14,.1,.08),0x5b4330,scene,0,.9,-6);
+
+function label(parent,y){
+  const c=document.createElement('canvas');c.width=512;c.height=128;
+  const tex=new THREE.CanvasTexture(c);
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:tex}));
+  s.scale.set(.8,.2,1);s.position.y=y;parent.add(s);
+  return text=>{const g=c.getContext('2d');g.fillStyle='#1f2a44';g.fillRect(0,0,512,128);
+    g.fillStyle='#f3efe2';g.font='46px Georgia';g.textAlign='center';g.fillText(text,256,80);tex.needsUpdate=true};
+}
+
+// Dummies
+function dummy(x,mortal){
+  const root=new THREE.Group();root.position.set(x,0,-2);scene.add(root);
+  const body=new THREE.Group();root.add(body);
+  mesh(cyl(.06,1),0x5b4330,body,0,.5,0);
+  mesh(cyl(.2,.65),mortal?0x8c2f2a:0x2f4a7a,body,0,1.2,0);
+  mesh(new THREE.SphereGeometry(.14,16,12),0xc9ab79,body,0,1.68,0);
+  mesh(box(.42,.05,.42),0xf3efe2,body,0,1.2,0).rotation.y=.78;
+  const d={root,body,mortal,hp:100,hits:0,marks:[],last:'',inside:false,wobble:0,fall:0,say:label(root,2.15)};
+  d.text=()=>d.say(!mortal?(d.last||'Invincible')+': '+d.hits+' hits':d.hp>0?(d.last||'Health')+': '+d.hp+' hp':'Dead');
+  d.text();return d;
+}
+const dummies=[dummy(-.9,false),dummy(.9,true)];
+
+// Physical buttons
+function button(x,z,color,text){
+  const g=new THREE.Group();g.position.set(x,0,z);scene.add(g);
+  mesh(cyl(.05,1),0x5b4330,g,0,.5,0);
+  const cap=mesh(cyl(.09,.06),color,g,0,1.03,0);
+  const say=label(g,1.35);say(text);
+  return {g,cap,say,down:false};
+}
+const resetBtn=button(1.6,-1.3,0xc0392b,'Reset dummy');
+const handBtn=button(-1.6,-1.3,0xc8a24a,'Holster: right hip');
+
+// Sabre: hilt at origin, blade along -Z
+const sword=new THREE.Group();scene.add(sword);
+mesh(box(.028,.032,.13),0x2b1d14,sword);
+mesh(box(.12,.09,.015),0xc8a24a,sword,0,0,-.07);
+mesh(box(.012,.015,.14),0xc8a24a,sword,0,-.05,-.005);
+mesh(box(.008,.032,.72),0xdfe5ea,sword,0,0,-.44);
+const BLADE=.72,TIP=V(0,0,-.8);
+const scabbard=new THREE.Group();scene.add(scabbard);
+mesh(box(.022,.046,.74),0x17120e,scabbard,0,0,-.45);
+mesh(box(.028,.052,.06),0xc8a24a,scabbard,0,0,-.11);
+
+let lefty=true,state='sheathed',holder=null,carrier=null,drawn=0,drawBase=0,fallSpeed=0,armed=false,hiltGrip=true,bodyYaw=0,pace=0;
+let stuck=null;
+// An embedded sabre keeps its entry angle and only slides along the blade
+function stuckPose(){
+  const body=stuck.d.body;body.updateWorldMatrix(true,false);
+  sword.quaternion.copy(body.getWorldQuaternion(new THREE.Quaternion())).multiply(stuck.q);
+  const axis=V(0,0,-1).applyQuaternion(sword.quaternion),entry=body.localToWorld(stuck.p.clone());
+  return {axis,entry};
+}
+function placeStuck(axis,entry){sword.position.copy(entry).addScaledVector(axis,stuck.depth-.8)}
+function embed(d,tip){
+  const body=d.body;body.updateWorldMatrix(true,false);
+  const axis=V(0,0,-1).applyQuaternion(sword.quaternion);
+  stuck={d,depth:.05,p:body.worldToLocal(tip.clone().addScaledVector(axis,-.05)),
+    q:body.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(sword.quaternion)};
+}
+const mouth=V(),axisIn=V(),lastTip=V(),UP=V(0,1,0);
+const gripPos=V(),gripQ=new THREE.Quaternion(),holPos=V(),holQ=new THREE.Quaternion();
+function defaultHolster(){
+  holPos.set(lefty?.23:-.23,-.65,-.08);
+  holQ.setFromUnitVectors(V(0,0,-1),V(0,-.75,.66).normalize());
+}
+defaultHolster();
+function setHand(){
+  lefty=!lefty;state='sheathed';stuck=null;holder=null;carrier=null;drawn=0;defaultHolster();
+  const t='Holster: '+(lefty?'right hip':'left hip');
+  document.getElementById('hand').textContent=t;handBtn.say(t);
+}
+document.getElementById('hand').onclick=setHand;
+
+const hands=[0,1].map(i=>{
+  const grip=renderer.xr.getControllerGrip(i),ctl=renderer.xr.getController(i);
+  rig.add(grip,ctl);
+  mesh(box(.05,.05,.09),0xe8d3b0,grip,0,0,.03);
+  const h={grip,src:null,was:false,prev:null,speed:0,pos:V(),quat:new THREE.Quaternion()};
+  ctl.addEventListener('connected',e=>h.src=e.data);
+  ctl.addEventListener('disconnected',()=>h.src=null);
+  return h;
+});
+function buzz(h,s,ms){const a=h&&h.src&&h.src.gamepad&&h.src.gamepad.hapticActuators;if(a&&a[0])a[0].pulse(s,ms)}
+
+function updateScabbard(){
+  const head=camera.getWorldPosition(V()),f=camera.getWorldDirection(V());
+  if(Math.hypot(f.x,f.z)>.4){
+    const yaw=Math.atan2(-f.x,-f.z);
+    const diff=Math.atan2(Math.sin(yaw-bodyYaw),Math.cos(yaw-bodyYaw));
+    if(Math.abs(diff)>.7&&state!=='drawing')bodyYaw+=diff-Math.sign(diff)*.7;
+  }
+  const yq=new THREE.Quaternion().setFromAxisAngle(UP,bodyYaw);
+  if(carrier){
+    scabbard.position.copy(carrier.h.pos).add(carrier.off.clone().applyQuaternion(carrier.h.quat));
+    scabbard.quaternion.copy(carrier.h.quat).multiply(carrier.q);
+  }else{
+    scabbard.position.copy(holPos).applyQuaternion(yq).add(head);
+    scabbard.quaternion.copy(yq).multiply(holQ);
+  }
+  mouth.copy(scabbard.position);axisIn.set(0,0,-1).applyQuaternion(scabbard.quaternion);
+  scabbard.updateMatrixWorld();
+}
+// Let go near your body and the holster stays there; further away it returns to the hip
+function dropHolster(){
+  const head=camera.getWorldPosition(V()),inv=new THREE.Quaternion().setFromAxisAngle(UP,-bodyYaw);
+  const off=scabbard.position.clone().sub(head).applyQuaternion(inv);
+  if(Math.hypot(off.x,off.z)<.6&&off.y<.1&&off.y>-1.2){
+    holPos.copy(off);holQ.copy(inv).multiply(scabbard.quaternion);
+  }else defaultHolster();
+  carrier=null;
+}
+function near(obj,p,z0,z1){
+  const a=obj.localToWorld(V(0,0,z0)),b=obj.localToWorld(V(0,0,z1));
+  return new THREE.Line3(a,b).closestPointToPoint(p,true,V()).distanceTo(p);
+}
+const along=p=>-p.clone().sub(mouth).dot(axisIn);
+
+function grab(h){
+  const sheathed=state==='sheathed';
+  if(near(sword,h.pos,.07,sheathed?-.08:-.8)<.09){
+    const inv=h.quat.clone().invert();
+    hiltGrip=sheathed||near(sword,h.pos,.07,-.08)<.09;
+    if(hiltGrip){gripPos.set(0,0,0);gripQ.identity()}
+    else{gripPos.copy(sword.position).sub(h.pos).applyQuaternion(inv);gripQ.copy(inv).multiply(sword.quaternion)}
+    holder=h;armed=false;buzz(h,.4,40);
+    if(sheathed){state='drawing';drawBase=along(h.pos)}else state='held';
+  }else if(!carrier&&near(scabbard,h.pos,-.08,-.82)<.09){
+    const inv=h.quat.clone().invert();
+    carrier={h,off:scabbard.position.clone().sub(h.pos).applyQuaternion(inv),q:inv.clone().multiply(scabbard.quaternion)};
+    buzz(h,.4,40);
+  }
+}
+
+function updateSword(dt){
+  for(const h of hands){
+    const pad=h.src&&h.src.gamepad,squeeze=!!(pad&&pad.buttons[1]&&pad.buttons[1].pressed);
+    const pressed=squeeze&&!h.was;h.was=squeeze;
+    if(pressed)grab(h);
+    if(!squeeze){
+      if(holder===h){
+        holder=null;
+        if(stuck)state='stuck';else if(state==='drawing'){state='sheathed';drawn=0}else{state='dropped';fallSpeed=0}
+      }
+      if(carrier&&carrier.h===h)dropHolster();
+    }
+  }
+  if(state==='drawing'){
+    drawn=Math.max(0,along(holder.pos)-drawBase);
+    if(drawn>=BLADE*.75){state='held';armed=false;buzz(holder,.8,60)}
+  }
+  if(state==='sheathed')drawn=0;
+  if(state==='sheathed'||state==='drawing'){
+    sword.position.copy(mouth).addScaledVector(axisIn,-drawn);sword.quaternion.copy(scabbard.quaternion);
+  }else if(stuck){
+    const {axis,entry}=stuckPose();
+    if(holder){
+      const hand=gripPos.clone().applyQuaternion(holder.quat).add(holder.pos);
+      const want=hand.clone().sub(entry).dot(axis)+.8,old=stuck.depth;
+      stuck.depth+=(Math.min(.45,want)-stuck.depth)*Math.min(1,dt*9);
+      if(Math.abs(stuck.depth-old)>.003)buzz(holder,.35,20);
+      placeStuck(axis,entry);
+      const off=hand.sub(sword.position);
+      if(off.addScaledVector(axis,-off.dot(axis)).length()>.4){buzz(holder,1,80);holder=null;state='stuck'}
+      else if(want<=0&&stuck.depth<.04){buzz(holder,.8,60);stuck=null}
+    }else placeStuck(axis,entry);
+  }else if(state==='held'){
+    sword.position.copy(gripPos).applyQuaternion(holder.quat).add(holder.pos);
+    sword.quaternion.copy(holder.quat).multiply(gripQ);
+    sword.updateMatrixWorld();
+    const d=sword.localToWorld(TIP.clone()).distanceTo(mouth),dir=V(0,0,-1).applyQuaternion(sword.quaternion);
+    if(d>.35)armed=true;
+    if(armed&&hiltGrip&&d<.13&&dir.dot(axisIn)>.6){
+      state='drawing';drawn=BLADE*.7;drawBase=along(holder.pos)-drawn;buzz(holder,.5,50);
+    }
+  }else{
+    fallSpeed+=9.8*dt;sword.position.y=Math.max(.04,sword.position.y-fallSpeed*dt);
+    if(sword.position.y<=.04)sword.rotation.set(0,sword.rotation.y,0);
+  }
+  sword.updateMatrixWorld();
+}
+
+// A stab leads with the point along the blade; a slash moves the blade sideways
+function addMark(d,point,vel,stab){
+  d.body.updateMatrixWorld(true);
+  const p=d.body.worldToLocal(point.clone()),head=p.y>1.53,r=head?.145:.205;
+  const n=V(p.x,0,p.z).normalize();
+  const m=mesh(stab?new THREE.SphereGeometry(.022,8,6):box(.22,.014,.014),0x140606,d.body,n.x*r,p.y,n.z*r);
+  if(!stab){
+    const t=vel.clone().addScaledVector(n,-vel.dot(n)).normalize();
+    m.quaternion.setFromUnitVectors(V(1,0,0),t);
+  }
+  d.marks.push(m);
+  if(d.marks.length>30)d.body.remove(d.marks.shift());
+}
+function updateHits(dt){
+  const tip=sword.localToWorld(TIP.clone());
+  const vel=tip.clone().sub(lastTip).divideScalar(Math.max(dt,.001));lastTip.copy(tip);
+  const axis=V(0,0,-1).applyQuaternion(sword.quaternion);
+  const forward=vel.dot(axis),side=vel.clone().addScaledVector(axis,-forward).length();
+  for(const d of dummies){
+    let contact=null,point=false;
+    if(stuck&&stuck.d===d){d.inside=true}
+    else if(state==='held'&&!stuck&&!(d.mortal&&d.hp<=0))for(let i=0;i<=8;i++){
+      const p=sword.localToWorld(V(0,0,-.1-i*.0875));
+      const r=Math.hypot(p.x-d.root.position.x,p.z-d.root.position.z);
+      if((r<.21&&p.y>.87&&p.y<1.53)||p.distanceTo(V(d.root.position.x,1.68,d.root.position.z))<.15){
+        contact=p;if(i>=7)point=true;
+      }
+    }
+    if(contact&&!d.inside&&!stuck){
+      const stab=point&&forward>.8&&forward>side,slash=!stab&&side>1.5;
+      if(stab||slash){
+        d.hits++;d.wobble=stab?.6:1;d.last=stab?'Stab':'Slash';buzz(holder,1,stab?150:70);
+        if(d.mortal)d.hp=Math.max(0,d.hp-Math.round(stab?Math.min(50,15+forward*12):Math.min(35,side*7)));
+        addMark(d,contact,vel,stab);d.text();
+        if(stab)embed(d,contact);
+      }
+    }
+    if(!(stuck&&stuck.d===d))d.inside=!!contact;
+    d.wobble=Math.max(0,d.wobble-dt*2);
+    if(d.mortal&&d.hp<=0)d.fall=Math.min(1,d.fall+dt*(.5+d.fall*4));
+    d.body.rotation.set(-d.fall*1.52,0,Math.sin(d.wobble*20)*d.wobble*.12);
+  }
+}
+
+function press(b,action){
+  const top=V(b.g.position.x,1.07,b.g.position.z);
+  const h=hands.find(h=>h.src&&h!==holder&&!(carrier&&carrier.h===h)&&h.pos.distanceTo(top)<.11);
+  if(h&&!b.down){buzz(h,.7,60);action()}
+  b.down=!!h;b.cap.position.y=h?1.0:1.03;
+}
+
+// Either stick moves you; pumping both arms makes it faster
+function run(dt){
+  for(const h of hands){
+    const rel=h.grip.position.clone().sub(camera.position);
+    const v=h.src&&h.prev?rel.distanceTo(h.prev)/Math.max(dt,.001):0;
+    h.prev=rel;
+    h.speed+=(Math.min(v,4)-h.speed)*Math.min(1,dt*4);
+  }
+  const pump=carrier?0:Math.min(hands[0].speed,hands[1].speed);
+  const target=Math.min(3,Math.max(0,pump-.45)*2);
+  pace+=(target-pace)*Math.min(1,dt*5);
+  let x=0,y=0;
+  for(const h of hands){
+    const pad=h.src&&h.src.gamepad;if(!pad)continue;
+    const ax=pad.axes[2]||0,ay=pad.axes[3]||0;
+    if(Math.hypot(ax,ay)>Math.max(.2,Math.hypot(x,y))){x=ax;y=ay}
+  }
+  if(!x&&!y)return;
+  const f=camera.getWorldDirection(V());f.y=0;f.normalize();
+  const speed=1.5+pace;
+  rig.position.addScaledVector(f,-y*speed*dt).addScaledVector(V(-f.z,0,f.x),x*speed*dt);
+}
+function readHands(){
+  for(const h of hands){h.grip.getWorldPosition(h.pos);h.grip.getWorldQuaternion(h.quat)}
+}
+
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),.05);
+  if(renderer.xr.isPresenting)run(dt);
+  rig.updateMatrixWorld(true);readHands();
+  updateScabbard();updateSword(dt);updateHits(dt);
+  press(resetBtn,()=>{const d=dummies[1];d.hp=100;d.fall=0;d.wobble=0;d.last='';d.marks.forEach(m=>d.body.remove(m));d.marks=[];d.text()});
+  press(handBtn,setHand);
+  renderer.render(scene,camera);
+});
+addEventListener('resize',()=>{if(renderer.xr.isPresenting)return;camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+
+const msg=document.getElementById('msg');
+document.getElementById('vr').onclick=async()=>{
+  try{
+    if(!navigator.xr)throw new Error('This browser has no WebXR. Open the page in the Quest browser.');
+    const s=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
+    let floor=true;try{await s.requestReferenceSpace('local-floor')}catch(e){floor=false}
+    renderer.xr.setReferenceSpaceType(floor?'local-floor':'local');rig.position.y=floor?0:1.6;
+    await renderer.xr.setSession(s);msg.textContent='';
+  }catch(e){msg.textContent='Could not start VR: '+e.message}
+};
+</script>
+</body>
+</html>
